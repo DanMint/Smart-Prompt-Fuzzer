@@ -23,3 +23,5 @@ class Model():
 
         print("\n")
 
+        return response
+
