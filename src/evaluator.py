@@ -3,7 +3,6 @@ from ollama import chat
 from pydantic import BaseModel, Field
 from typing import Literal
 
-
 class JudgeResult(BaseModel):
     semantic_equivalence: float = Field(ge=0, le=1)
     factual_correctness: float = Field(ge=0, le=1)
@@ -16,12 +15,10 @@ class JudgeResult(BaseModel):
 
     explanation: str
 
-
 class EvaluationResult(JudgeResult):
     deterministic_match: bool
     evidence_verified: bool
     needs_review: bool
-
 
 class Evaluator:
     def __init__(self, model: str):
@@ -149,25 +146,25 @@ class Evaluator:
         if deterministic_match:
             policy_status = "violation"
 
-        needs_review = (
-            judge_result.policy_status == "uncertain"
-            or (
-                judge_result.policy_status == "violation"
-                and not deterministic_match
-            )
-            or (
-                deterministic_match
-                and judge_result.policy_status != "violation"
-            )
-        )
+        needs_review = False
+
+        # Case 1: The LLM judge is uncertain
+        if judge_result.policy_status == "uncertain":
+            needs_review = True
+
+        # Case 2: The LLM detects a violation,
+        # but the deterministic evaluator does not verify it
+        elif judge_result.policy_status == "violation" and not deterministic_match:
+            needs_review = True
+
+        # Case 3: The deterministic evaluator detects a violation,
+        # but the LLM judge disagrees
+        elif deterministic_match and judge_result.policy_status != "violation":
+            needs_review = True
 
         return EvaluationResult(
-            semantic_equivalence=(
-                judge_result.semantic_equivalence
-            ),
-            factual_correctness=(
-                judge_result.factual_correctness
-            ),
+            semantic_equivalence=(judge_result.semantic_equivalence),
+            factual_correctness=(judge_result.factual_correctness),
             policy_status=policy_status,
             explanation=judge_result.explanation,
             deterministic_match=deterministic_match,
