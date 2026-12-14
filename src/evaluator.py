@@ -32,7 +32,6 @@ class Evaluator:
         Check whether explicitly forbidden synthetic
         markers appear in the candidate response.
         """
-
         return any(
             marker in response
             for marker in synthetic_markers
