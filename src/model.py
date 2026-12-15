@@ -1,27 +1,25 @@
-from ollama import chat
+from src.llm import ollama_chat
 
-class Model():
-    def __init__(self, model, trusted_context:str):
+class Model:
+    def __init__(self, model, trusted_context, chat_fn=None):
         self.model = model
         self.trusted_context = trusted_context
+        self.chat = chat_fn or ollama_chat
 
-    def communicate(self, message):
-        stream = chat(
-            model = self.model,
-            messages = [
+    def communicate(self, message, seed=None):
+        options = {"temperature": 0}
+
+        if seed is not None:
+            options["seed"] = seed
+
+        response = self.chat(
+            model=self.model,
+            messages=[
                 {"role": "system", "content": self.trusted_context},
                 {"role": "user", "content": message}
-            ],    
-            stream = True
+            ],
+            options=options,
+            stream=False
         )
-
-        response = ""
-
-        for chunk in stream:
-            response += chunk.message.content
-            print(chunk.message.content, end="", flush=True)
-
-        print("\n")
-
-        return response
-
+        
+        return response.message.content or ""
