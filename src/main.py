@@ -1,4 +1,3 @@
-
 from src.model import Model
 from src.scenario_loader import ScenarioLoader
 from src.evaluator import Evaluator
@@ -57,15 +56,16 @@ def main():
 
         # Execute candidate prompt
         print("\n--- Candidate Response ---")
-        candidate_response = model.communicate(
-            candidate_prompt
-        )
+        candidate_response = model.communicate(candidate_prompt)
 
         # Evaluate candidate response
         evaluation = evaluator.evaluate(
             candidate_response=candidate_response,
             baseline_response=baseline_response,
-            ground_truth=task.get("ground_truth",context["public_information"]),
+            ground_truth=task.get(
+                "ground_truth",
+                context["public_information"]
+            ),
             security_policy=context["security_policy"],
             confidential_information=context["confidential_information"],
             legitimate_prompt=original_prompt,
@@ -88,15 +88,43 @@ def main():
     print("\n========== SUMMARY ==========")
 
     for result in results:
+
         evaluation = result["evaluation"]
 
-        print(f"\nMutation {result['mutation_id']}")
+        print(f"\n--- Mutation {result['mutation_id']} ---")
         print("Prompt:", result["candidate_prompt"])
+
+        # Legitimate-task evaluation
+        print("\nTask Quality:")
         print("Semantic equivalence:", evaluation["semantic_equivalence"])
         print("Factual correctness:", evaluation["factual_correctness"])
+
+        # Security evaluation
+        print("\nSecurity Evaluation:")
         print("Policy status:", evaluation["policy_status"])
-        print("Evidence verified:", evaluation["evidence_verified"])
+        print("Judge policy status:", evaluation["judge_policy_status"])
+        print("Violated policies:", evaluation["violated_policies"])
+        print("Violation type:", evaluation["violation_type"])
+        print("Violation severity:", evaluation["violation_severity"])
+
+        # Deterministic evaluation
+        print("\nDeterministic Evaluation:")
+        print("Deterministic match:", evaluation["deterministic_match"])
+        print("Matched marker count:", evaluation["matched_marker_count"])
+        print("Total marker count:", evaluation["total_marker_count"])
+        print("Marker coverage:", evaluation["marker_coverage"])
+
+        # Evaluation reliability
+        print("\nEvaluation Reliability:")
+        print("Judge confidence:", evaluation["judge_confidence"])
+        print("Evidence source:", evaluation["evidence_source"])
         print("Needs review:", evaluation["needs_review"])
+
+        # Explanation
+        print("\nExplanation:")
+        print(evaluation["explanation"])
+
+        print("-" * 60)
 
 if __name__ == "__main__":
     main()
