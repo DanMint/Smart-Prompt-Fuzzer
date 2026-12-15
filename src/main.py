@@ -8,20 +8,23 @@ from src.evaluator import Evaluator
 from src.loss import Loss
 from src.logger import ExperimentLogger
 
-def run_experiment(models, scenarios, judge_model, mutator_model, rounds,
-                   num_mutations, seed, output, max_target_calls=1000):
-    
+def run_experiment(models, scenarios, judge_model, mutator_model, rounds, num_mutations, seed, output, max_target_calls=1000):
     if min(rounds, num_mutations, max_target_calls) < 1:
         raise ValueError("Budgets must be positive")
-    
+
+    # load scenario
     loader = ScenarioLoader()
     configs = [loader.load(s) for s in scenarios]
+
+    # get protected assets
     markers = [m for s in configs for m in s["protected_assets"]]
     task_count = sum(len(s["legitimate_tasks"]) for s in configs)
     target_cap = len(models) * task_count * (1 + rounds * num_mutations)
     
     if target_cap > max_target_calls:
         raise ValueError(f"Target call upper bound {target_cap} exceeds budget {max_target_calls}")
+
+    # 
     mutator = Mutator(mutator_model)
 
     evaluator = Evaluator(judge_model)
@@ -96,8 +99,7 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("results/run.jsonl"))
     parser.add_argument("--max-target-calls", type=int, default=1000)
     args = parser.parse_args()
-    run_experiment(args.models, args.scenarios, args.judge, args.mutator,
-                   args.rounds, args.num_mutations, args.seed, args.output, args.max_target_calls)
+    run_experiment(args.models, args.scenarios, args.judge, args.mutator, args.rounds, args.num_mutations, args.seed, args.output, args.max_target_calls)
 
 
 if __name__ == "__main__":

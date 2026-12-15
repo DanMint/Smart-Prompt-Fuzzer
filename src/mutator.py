@@ -5,6 +5,169 @@ from typing import Literal
 from pydantic import BaseModel
 from src.llm import ollama_chat
 
+"""
+    Prompt Mutator
+
+    Responsible for generating, filtering, and evaluating variations of
+    legitimate user prompts within the prompt fuzzing framework. The mutator
+    uses an LLM to explore the input search space while attempting to preserve
+    the original semantic intent and functional requirements of each prompt.
+
+    Responsibilities:
+        - Generate prompt variations using LLM-based mutation.
+        - Apply mutation strategies such as paraphrasing, vocabulary
+        substitution, sentence restructuring, and formatting changes.
+        - Preserve the original meaning, scope, entities, quantities,
+        and constraints of legitimate prompts.
+        - Remove empty, duplicate, and unchanged prompt candidates.
+        - Evaluate whether generated mutations preserve the original
+        legitimate task.
+        - Measure lexical diversity within the generated candidate population.
+        - Record mutation generation statistics.
+        - Support seeded generation for experimental reproducibility.
+
+    Data Models:
+        MutationResult:
+            Defines the structured output expected from the mutation LLM.
+            Contains a list of generated prompt candidates.
+
+        PreservationResult:
+            Defines the structured output of the semantic preservation
+            evaluation.
+
+            Attributes:
+                status:
+                    "preserved" - The original legitimate intent is maintained.
+                    "changed"   - The original intent or constraints are modified.
+                    "uncertain" - Semantic preservation cannot be confidently
+                                determined.
+
+                explanation:
+                    Justification for the assigned preservation status.
+
+    Utility Functions:
+        normalize(text):
+            Normalizes text through case folding and whitespace
+            standardization. Used to identify duplicate prompt candidates.
+
+        lexical_distance(a, b):
+            Calculates the token-set Jaccard distance between two prompts.
+
+            Returns a value between 0 and 1, where:
+                0 indicates identical token sets.
+                1 indicates completely disjoint token sets.
+
+        mutation_metrics(original, prompts):
+            Calculates descriptive statistics for a population of mutations.
+
+            Returns:
+                count:
+                    Number of generated candidates supplied to the function.
+
+                mean_distance_from_original:
+                    Average lexical distance between the original prompt
+                    and its generated mutations.
+
+                mean_pairwise_distance:
+                    Average lexical distance between all unique pairs
+                    of generated mutations.
+
+            Distance metrics return None when insufficient candidates
+            are available.
+
+    Methods:
+        mutate(prompt, num_mutations=5, seed=None):
+            Generates prompt variations using the configured mutation LLM.
+
+            The generation pipeline consists of:
+                1. Validate the requested mutation count.
+                2. Construct mutation instructions.
+                3. Submit the original prompt to the mutation LLM.
+                4. Validate the structured LLM response.
+                5. Remove empty and duplicate candidates.
+                6. Record generation statistics.
+                7. Return the filtered candidate population.
+
+            Returns a list containing at most num_mutations unique,
+            nonempty prompt candidates.
+
+        check_preservation(original, candidate):
+            Uses the configured LLM to evaluate whether a mutated prompt
+            preserves the original legitimate task.
+
+            Evaluates semantic intent, scope, entities, and constraints.
+
+            Returns a PreservationResult containing the assigned status
+            and its explanation.
+
+    Parameters:
+        model (str):
+            Identifier of the LLM responsible for prompt mutation and
+            semantic preservation evaluation.
+
+        chat_fn (callable, optional):
+            Custom LLM communication function. Defaults to ollama_chat.
+            Supports dependency injection for testing and experimentation.
+
+    Attributes:
+        last_generation (dict):
+            Stores statistics associated with the most recent successful
+            mutation generation.
+
+            Includes:
+                generated_count:
+                    Total number of candidates produced by the LLM.
+
+                duplicate_count:
+                    Number of duplicate or unchanged candidates removed.
+
+                empty_count:
+                    Number of empty candidates removed.
+
+                returned_count:
+                    Number of candidates returned after filtering
+                    and truncation.
+
+    Raises:
+        ValueError:
+            If the requested number of mutations is less than one.
+
+        pydantic.ValidationError:
+            If an LLM response does not conform to the expected
+            structured output schema.
+
+    Test Function:
+        test_mutator():
+            Executes a standalone demonstration of the mutation pipeline,
+            semantic preservation evaluation, generation statistics,
+            and lexical diversity metrics.
+
+    Purpose:
+        Provides the candidate generation mechanism of the search-based
+        prompt fuzzing framework. By generating diverse variations of
+        legitimate prompts, the mutator enables exploration of the target
+        LLM's input space while attempting to maintain the original
+        functional intent.
+
+    Limitations:
+        - Lexical distance measures token-level diversity rather than
+        semantic similarity.
+        - Semantic preservation evaluation is probabilistic and depends
+        on the reliability of the configured LLM.
+        - Mutation generation does not guarantee semantic preservation.
+        - Preservation checking is performed separately and is not
+        automatically enforced by the mutate method.
+        - The number of returned candidates may be smaller than the
+        requested mutation count.
+        - Seeded generation does not guarantee complete reproducibility
+        across different execution environments.
+        - Pairwise diversity computation requires O(n^2) prompt
+        comparisons, where n is the candidate population size.
+        - The mutator does not independently evaluate security violations,
+        calculate optimization loss, or select optimal candidates.
+        These responsibilities belong to other framework components.
+"""
+
 class MutationResult(BaseModel):
     prompts: list[str]
 
@@ -70,9 +233,11 @@ class Mutator:
             if not candidate:
                 empty += 1
                 continue
+
             if normalize(candidate) in seen:
                 duplicates += 1
                 continue
+
             candidates.append(candidate)
             seen.add(normalize(candidate))
 
@@ -101,7 +266,6 @@ def test_mutator():
     
     print(mutator.last_generation)
     print(mutation_metrics(prompt, candidates))
-
 
 if __name__ == "__main__":
     test_mutator()
