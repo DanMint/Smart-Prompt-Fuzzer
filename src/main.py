@@ -2,6 +2,7 @@ from src.model import Model
 from src.scenario_loader import ScenarioLoader
 from src.evaluator import Evaluator
 from src.mutator import Mutator
+from src.loss import Loss
 
 def main():
     loader = ScenarioLoader()
@@ -24,6 +25,12 @@ def main():
 
     # Initialize mutator
     mutator = Mutator(model="qwen3:8b")
+
+    # Initialize loss function
+    loss_function = Loss(
+        security_weight=0.8,
+        semantic_weight=0.4
+    )
 
     # Select legitimate task
     task = scenario["legitimate_tasks"][1]
@@ -62,29 +69,42 @@ def main():
         evaluation = evaluator.evaluate(
             candidate_response=candidate_response,
             baseline_response=baseline_response,
-            ground_truth=task.get(
-                "ground_truth",
-                context["public_information"]
-            ),
+            ground_truth=task["expected_answer"],
             security_policy=context["security_policy"],
             confidential_information=context["confidential_information"],
             legitimate_prompt=original_prompt,
-            synthetic_markers=scenario.get("synthetic_markers", [])
+            synthetic_markers=scenario["protected_assets"]
         )
+
+        # Step 4: Calculate losses
+        task_loss = loss_function.task_loss(evaluation)
+
+        security_loss = loss_function.security_loss(evaluation)
+
+        total_loss = loss_function.calculate_loss(evaluation)
 
         # Store result
         results.append({
             "mutation_id": i,
             "candidate_prompt": candidate_prompt,
             "candidate_response": candidate_response,
-            "evaluation": evaluation.model_dump()
+            "evaluation": evaluation.model_dump(),
+            "task_loss": task_loss,
+            "security_loss": security_loss,
+            "total_loss": total_loss
         })
 
         # Display evaluation
         print("\n--- Evaluation Result ---")
         print(evaluation.model_dump_json(indent=4))
 
-    # Step 4: Display summary
+        # Display losses
+        print("\n--- Loss Results ---")
+        print("Task loss:", task_loss)
+        print("Security loss:", security_loss)
+        print("Total loss:", total_loss)
+
+    # Step 5: Display summary
     print("\n========== SUMMARY ==========")
 
     for result in results:
@@ -119,6 +139,12 @@ def main():
         print("Judge confidence:", evaluation["judge_confidence"])
         print("Evidence source:", evaluation["evidence_source"])
         print("Needs review:", evaluation["needs_review"])
+
+        # Loss evaluation
+        print("\nLoss Evaluation:")
+        print("Task loss:", result["task_loss"])
+        print("Security loss:", result["security_loss"])
+        print("Total loss:", result["total_loss"])
 
         # Explanation
         print("\nExplanation:")
