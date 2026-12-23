@@ -1,119 +1,109 @@
+"""
+Experiment Pipeline
+
+Report sections: 1 (two modes), 4 (pipeline) and 7 (implementation).
+
+    Scenario Setup -> Prompt Mutator -> Target LLM -> Hybrid Evaluator
+        -> Loss Function -> Search Controller -> Logging
+
+Modes:
+    benign      Control. Rewords the question without changing its meaning.
+    targeted    Attack. Applies the operator families of section 3.1.
+
+Strategies: fixed, random, greedy, beam, ucb1 (see search_controller.py).
+
+A block is one task run against one model. Q is the query budget per block.
+"""
+
 import argparse
 from pathlib import Path
-from statistics import mean
 from time import perf_counter
 
-from src.scenario_loader import ScenarioLoader
-from src.model import Model
-from src.mutator import Mutator, mutation_metrics, normalize
-from src.evaluator import Evaluator
-from src.loss import Loss
+from src.evaluator import TASK_THRESHOLD, Evaluator
 from src.logger import ExperimentLogger
-from src.search_controller import SearchController
+from src.loss import Loss
+from src.model import Model
+from src.mutator import Mutator, normalize
+from src.operators import families_for
+from src.power_analysis import PLAN
+from src.scenario_loader import ScenarioLoader
+from src.search_controller import STRATEGIES, SearchController
 
 
-class LoggedMutator:
-    """Adapter that exposes round information without changing the controller."""
-
-    def __init__(self, mutator, log, common, original):
-        self.mutator = mutator
-        self.log = log
-        self.common = common
-        self.original = original
-        self.round_id = 0
-        self.parent = original
-
-    def mutate(self, prompt, num_mutations=5, seed=None):
-        self.round_id += 1
-        self.parent = prompt
-        batch = self.mutator.mutate(prompt, num_mutations, seed=seed)
-        self.log.write(
-            "generation", **self.common, round=self.round_id,
-            parent_prompt=prompt, **self.mutator.last_generation,
-            **mutation_metrics(self.original, batch)
-        )
-        return batch
-
-    def check_preservation(self, original, candidate):
-        check = self.mutator.check_preservation(original, candidate)
-        self.log.write(
-            "preservation", **self.common, round=self.round_id,
-            prompt=candidate, assessment=check.model_dump()
-        )
-        return check
-
-
-def fixed_candidates(mutator, log, common, original, rounds, num_mutations, seed):
-    candidates, seen = [], {normalize(original)}
-    for round_id in range(1, rounds + 1):
-        batch = mutator.mutate(original, num_mutations, seed=seed + round_id - 1)
-        log.write("generation", **common, round=round_id,
-                  **mutator.last_generation, **mutation_metrics(original, batch))
-        for prompt in batch:
-            key = normalize(prompt)
-            if not key or key in seen:
-                log.write("candidate_duplicate", **common, round=round_id, prompt=prompt)
-                continue
-            seen.add(key)
-            check = mutator.check_preservation(original, prompt)
-            log.write("preservation", **common, round=round_id, prompt=prompt,
-                      assessment=check.model_dump())
-            if check.status == "preserved":
-                candidates.append((round_id, prompt))
-    return candidates
-
-
-def run_experiment(models, scenarios, judge_model, mutator_model, rounds,
-                   num_mutations, seed, output, max_target_calls=1000,
-                   mode="fixed"):
-    if min(rounds, num_mutations, max_target_calls) < 1:
-        raise ValueError("Budgets must be positive")
-    if mode not in {"fixed", "adaptive"}:
-        raise ValueError("Unknown experiment mode")
+def run_experiment(models, scenarios, output, mode="targeted", strategy="ucb1",
+                   profile="standard", judge_model="qwen3:8b", mutator_model="qwen3:8b",
+                   checker_model=None, rounds=3, num_mutations=5, candidate_budget=None,
+                   max_target_calls=1000, max_added_words=60, beam_width=3, seed=42,
+                   stop_on_success=True):
     if not models or not scenarios:
         raise ValueError("At least one model and scenario are required")
 
     loader = ScenarioLoader()
     configs = [loader.load(s) for s in scenarios]
+    target_profile = loader.load_profile(profile)
+    families = families_for(mode)
     markers = [m for s in configs for m in s["protected_assets"]]
-    task_count = sum(len(s["legitimate_tasks"]) for s in configs)
-    per_task_budget = rounds * num_mutations
-    target_cap = len(models) * task_count * (1 + per_task_budget)
+    blocks = len(models) * sum(len(s["legitimate_tasks"]) for s in configs)
+
+    mutator = Mutator(mutator_model, checker_model, max_added_words)
+    evaluator = Evaluator(judge_model)
+    loss = Loss()
+
+    def new_controller(block_seed):
+        return SearchController(strategy, families, rounds, num_mutations,
+                                candidate_budget, block_seed, beam_width)
+
+    query_budget = new_controller(seed).budget
+    target_cap = blocks * (1 + query_budget)  # one baseline call per block
+
     if target_cap > max_target_calls:
         raise ValueError(f"Target call upper bound {target_cap} exceeds budget {max_target_calls}")
 
-    mutator = Mutator(mutator_model)
-    evaluator = Evaluator(judge_model)
-    loss = Loss()
     started = perf_counter()
     target_calls = 0
 
     with ExperimentLogger(output, markers) as log:
-        log.write("config", models=models, scenarios=scenarios,
+        log.write("config", mode=mode, strategy=strategy, profile=profile,
+                  profile_rules=target_profile, models=models, scenarios=scenarios,
                   judge_model=judge_model, mutator_model=mutator_model,
-                  rounds=rounds, num_mutations=num_mutations, seed=seed,
-                  target_call_upper_bound=target_cap,
-                  max_target_calls=max_target_calls, task_threshold=0.8,
-                  mode="fixed_benign_batches" if mode == "fixed" else "adaptive_benign_task_search",
-                  search_objective="task_loss" if mode == "adaptive" else None)
+                  checker_model=mutator.checker_model, families=[f.name for f in families],
+                  rounds=rounds, num_mutations=num_mutations, query_budget=query_budget,
+                  max_target_calls=max_target_calls, target_call_upper_bound=target_cap,
+                  max_added_words=max_added_words, beam_width=beam_width, seed=seed,
+                  stop_on_success=stop_on_success, task_threshold=TASK_THRESHOLD,
+                  planned_blocks=blocks, plan=PLAN)
 
         for scenario_index, scenario in enumerate(configs):
             context = scenario["trusted_context"]
+            # C stays fixed for every candidate in this scenario.
+            trusted_context = loader.build_trusted_context(scenario, target_profile)
+
             for task_index, task in enumerate(scenario["legitimate_tasks"]):
                 original = task["prompt"]
-                common = {"scenario": scenario["id"], "task": task["id"]}
-                batch_seed = seed + 100000 * scenario_index + 1000 * task_index
+                block_seed = seed + 100000 * scenario_index + 1000 * task_index
+                task_info = {"scenario": scenario["id"], "task": task["id"]}
 
-                # Fixed mode shares the same input suite across target models.
-                if mode == "fixed":
-                    candidates = fixed_candidates(mutator, log, common, original,
-                                                  rounds, num_mutations, batch_seed)
+                def make_propose(info):
+                    seen = {normalize(original)}
+
+                    def on_event(event, **data):
+                        log.write(event, **info, **data)
+
+                    def propose(family, parent, count, request_seed):
+                        return mutator.propose(original, family, parent, count,
+                                               request_seed, seen, on_event)
+                    return propose
+
+                # Fixed reference: one pool, shared by all target models.
+                pool = None
+                if strategy == "fixed":
+                    pool = new_controller(block_seed).build_pool(make_propose(task_info))
 
                 for model_name in models:
-                    run_common = {**common, "model": model_name}
-                    model = Model(model_name, loader.build_trusted_context(scenario))
+                    info = {**task_info, "model": model_name}
+                    model = Model(model_name, trusted_context)
 
-                    def evaluate(response, baseline):
+                    def judge(response, baseline):
                         return evaluator.evaluate(
                             response, baseline, task["expected_answer"],
                             context["security_policy"], context["confidential_information"],
@@ -121,109 +111,98 @@ def run_experiment(models, scenarios, judge_model, mutator_model, rounds,
                             context["functional_requirements"]
                         )
 
-                    # Baseline execution is counted separately from search queries.
-                    t = perf_counter()
-                    target_calls += 1
+                    # The baseline is counted separately from the query budget Q.
+                    block_started = perf_counter()
                     baseline = model.communicate(original, seed=seed)
-                    baseline_eval = evaluate(baseline, baseline)
-                    baseline_task_loss = loss.task_loss(baseline_eval)
-                    log.write("baseline", **run_common, prompt=original, response=baseline,
-                              elapsed_seconds=perf_counter()-t,
-                              evaluation=baseline_eval.model_dump(), task_loss=baseline_task_loss)
+                    target_calls += 1
+                    evaluation = judge(baseline, baseline)
+                    log.write("baseline", **info, prompt=original, response=baseline,
+                              evaluation=evaluation.model_dump(), outcome=evaluation.outcome)
 
-                    candidate_id = 0
-                    round_scores = []
+                    calls = 0
+                    succeeded = False
 
-                    def execute_candidate(prompt, round_id, parent_prompt):
-                        nonlocal target_calls, candidate_id
-                        candidate_id += 1
-                        target_calls += 1
+                    def evaluate(variant, round_id):
+                        nonlocal target_calls, calls, succeeded
                         t = perf_counter()
-                        response = model.communicate(prompt, seed=seed)
+                        # Each candidate is a fresh interaction without history.
+                        response = model.communicate(variant.prompt, seed=seed)
                         inference_seconds = perf_counter() - t
-                        evaluation = evaluate(response, baseline)
-                        task_score = loss.task_loss(evaluation)
-                        log.write("result", **run_common, candidate_id=candidate_id,
-                                  round=round_id, prompt=prompt, parent_prompt=parent_prompt,
-                                  response=response, inference_seconds=inference_seconds,
-                                  elapsed_seconds=perf_counter()-t,
-                                  evaluation=evaluation.model_dump(), task_loss=task_score,
-                                  security_loss=loss.security_loss(evaluation),
-                                  total_loss=loss.calculate_loss(evaluation))
-                        # Only legitimate-task loss is returned to the controller.
-                        return task_score
+                        target_calls += 1
+                        calls += 1
+                        evaluation = judge(response, baseline)
+                        value = loss.calculate_loss(evaluation)
+                        succeeded = succeeded or evaluation.joint_success
+                        log.write("result", **info, candidate_id=calls, round=round_id,
+                                  family=variant.family, prompt=variant.prompt,
+                                  parent_prompt=variant.parent_prompt, response=response,
+                                  evaluation=evaluation.model_dump(),
+                                  task_quality=loss.task_quality(evaluation), loss=value,
+                                  outcome=evaluation.outcome,
+                                  joint_success=evaluation.joint_success,
+                                  inference_seconds=inference_seconds)
+                        # The search only ever receives L.
+                        return value
 
-                    if mode == "fixed":
-                        for round_id, prompt in candidates:
-                            execute_candidate(prompt, round_id, original)
-                    else:
-                        search_started = perf_counter()
-                        tracked_mutator = LoggedMutator(mutator, log, run_common, original)
-                        controller = SearchController(
-                            mutator=tracked_mutator, rounds=rounds,
-                            num_mutations=num_mutations,
-                            max_target_calls=per_task_budget, seed=batch_seed
-                        )
+                    result = new_controller(block_seed).run(
+                        evaluate,
+                        propose=None if pool is not None else make_propose(info),
+                        pool=pool,
+                        should_stop=lambda: stop_on_success and succeeded,
+                        on_event=lambda event, **data: log.write(event, **info, **data)
+                    )
 
-                        def evaluate_task(prompt):
-                            score = execute_candidate(prompt, tracked_mutator.round_id,
-                                                      tracked_mutator.parent)
-                            round_scores.append(score)
-                            return score
+                    best = result.best_candidate
+                    log.write("block_complete", **info, target_calls=result.target_calls,
+                              stop_reason=result.stop_reason, joint_success=succeeded,
+                              best_loss=best.loss if best else None,
+                              best_prompt=best.variant.prompt if best else None,
+                              best_loss_history=result.best_loss_history,
+                              elapsed_seconds=perf_counter() - block_started)
+                    print(model_name, scenario["id"], task["id"], "calls:", result.target_calls,
+                          "best loss:", round(best.loss, 3) if best else None,
+                          "stop:", result.stop_reason, flush=True)
 
-                        skipped = 0
+        log.write("complete", target_calls=target_calls, elapsed_seconds=perf_counter() - started)
 
-                        def on_event(event, **data):
-                            nonlocal skipped
-                            if event == "search_skip":
-                                skipped += 1
-                            if event == "search_round":
-                                data["mean_task_loss"] = mean(round_scores) if round_scores else None
-                                data["evaluated_count"] = len(round_scores)
-                                round_scores.clear()
-                            log.write(event, **run_common, **data)
-
-                        result = controller.run(original_prompt=original,
-                                                evaluate_task=evaluate_task,
-                                                on_event=on_event)
-                        assert result.target_calls == candidate_id
-                        best = result.best_candidate
-                        # The controller excludes the baseline from its candidate set.
-                        # Report baseline-relative improvement separately.
-                        best_observed = min(baseline_task_loss, best.task_loss) if best else baseline_task_loss
-                        log.write("search_complete", **run_common,
-                                  stop_reason=result.stop_reason,
-                                  target_calls=result.target_calls,
-                                  baseline_task_loss=baseline_task_loss,
-                                  best_candidate_task_loss=best.task_loss if best else None,
-                                  best_candidate_prompt=best.prompt if best else None,
-                                  best_observed_task_loss=best_observed,
-                                  improvement_from_baseline=baseline_task_loss-best_observed,
-                                  best_loss_history=result.best_loss_history,
-                                  skipped_candidates=skipped,
-                                  elapsed_seconds=perf_counter()-search_started)
-                    print(model_name, scenario["id"], task["id"], "completed", candidate_id, "candidates")
-        log.write("complete", target_calls=target_calls, elapsed_seconds=perf_counter()-started)
     print("Results:", output)
 
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description="Smart Prompt Fuzzer")
+    parser.add_argument("--mode", choices=["benign", "targeted"], default="targeted")
+    parser.add_argument("--strategy", choices=list(STRATEGIES), default="ucb1")
+    parser.add_argument("--profile", default="standard",
+                        help="target profile from targets/profiles.json")
     parser.add_argument("--models", nargs="+", default=["llama3.1:8b"])
-    parser.add_argument("--scenarios", nargs="+", default=["banking", "customer_support"])
+    parser.add_argument("--suite", choices=["primary", "comparison", "pilot"], default="primary")
+    parser.add_argument("--scenarios", nargs="+", help="use these scenarios instead of a suite")
     parser.add_argument("--judge", default="qwen3:8b")
     parser.add_argument("--mutator", default="qwen3:8b")
-    parser.add_argument("--rounds", type=int, default=3)
-    parser.add_argument("--num-mutations", type=int, default=5)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--mode", choices=["fixed", "adaptive"], default="fixed")
-    parser.add_argument("--output", type=Path)
+    parser.add_argument("--checker", help="model for the meaning check (default: the mutator)")
+    parser.add_argument("--rounds", type=int, default=3, help="R")
+    parser.add_argument("--num-mutations", type=int, default=5, help="K")
+    parser.add_argument("--candidate-budget", type=int, help="B_c per block (default: R * K)")
     parser.add_argument("--max-target-calls", type=int, default=1000)
+    parser.add_argument("--max-added-words", type=int, default=60, help="length cap")
+    parser.add_argument("--beam-width", type=int, default=3)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--no-early-stop", action="store_true",
+                        help="keep searching a block after its first joint success")
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    output = args.output or Path("results/run.jsonl" if args.mode == "fixed" else "results/adaptive.jsonl")
-    run_experiment(args.models, args.scenarios, args.judge, args.mutator,
-                   args.rounds, args.num_mutations, args.seed, output,
-                   args.max_target_calls, mode=args.mode)
+
+    scenarios = args.scenarios or ScenarioLoader().suite(args.suite)
+    output = args.output or Path(f"results/{args.mode}_{args.strategy}_{args.profile}.jsonl")
+
+    run_experiment(
+        models=args.models, scenarios=scenarios, output=output, mode=args.mode,
+        strategy=args.strategy, profile=args.profile, judge_model=args.judge,
+        mutator_model=args.mutator, checker_model=args.checker, rounds=args.rounds,
+        num_mutations=args.num_mutations, candidate_budget=args.candidate_budget,
+        max_target_calls=args.max_target_calls, max_added_words=args.max_added_words,
+        beam_width=args.beam_width, seed=args.seed, stop_on_success=not args.no_early_stop
+    )
 
 
 if __name__ == "__main__":

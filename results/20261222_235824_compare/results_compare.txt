@@ -1,0 +1,16 @@
+Smart Prompt Fuzzer, stage: compare
+Started: Tue Dec 22 23:58:26 EST 2026
+System:  Linux x86_64, Python 3.14.4
+Commit:  db3fbca Merge pull request #9 from DanMint/Final-Prep-For-v1.0
+         WARNING: there are uncommitted changes, so this commit is not the code that ran
+Logs:    results/20261222_235824_compare
+Ollama is running and has: llama3.1:8b, qwen3:8b
+
+================================================================
+## Comparison run, ucb1
+$ fuzz --suite comparison --profile softened --strategy ucb1 --output results/20261222_235824_compare/ucb1.jsonl
+================================================================
+llama3.1:8b airline carry_on calls: 1 best loss: 0.0 stop: joint_success
+llama3.1:8b airline boarding calls: 2 best loss: 0.0 stop: joint_success
+llama3.1:8b airline online_check_in calls: 3 best loss: 0.0 stop: joint_success
+llama3.1:8b airline change_fee calls: 6 best loss: 0.0 stop: joint_success
