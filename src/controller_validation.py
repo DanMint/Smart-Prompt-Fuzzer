@@ -1,176 +1,72 @@
 """
 Search Controller Validation
 
-Evaluates the search controller using a simulated discrete optimization
-problem with a known objective function.
+Compares the search strategies on a simulated target, without any LLM. One
+random operator family is weak. A new variant of that family leaks each marker
+part with a fixed chance, so any strategy can succeed by luck. A variant built
+on an earlier one keeps the parts that already leaked and tries the rest again.
+The other families never leak.
 
-Responsibilities:
-    - Validate parent selection and best-candidate retention.
-    - Verify convergence and query-budget enforcement.
-    - Compare greedy search against random search.
+It also compares the graded leak score with an all or nothing score, which is
+the claim of section 3.3 that a flat loss gives the search no direction.
 
 Limitations:
-    Simulated optimization performance does not establish effectiveness
-    against real LLM security boundaries.
+    The simulation checks the search code. It does not show how the strategies
+    perform against a real model.
 """
 
 import random
 from statistics import mean
-from types import SimpleNamespace
 
-from src.search_controller import SearchController
+from src.mutator import Variant
+from src.operators import TARGETED
+from src.search_controller import STRATEGIES, SearchController
 
-LIMIT = 100
-
-class MockMutator:
-    def mutate(self, prompt, num_mutations=5, seed=None):
-
-        position = int(prompt)
-
-        choices = [
-            p for p in range(
-                max(0, position - 15),
-                min(LIMIT, position + 15) + 1
-            )
-            if p != position
-        ]
-
-        rng = random.Random(seed)
-
-        return [
-            str(p) for p in rng.sample(
-                choices,
-                min(num_mutations, len(choices))
-            )
-        ]
-
-    def check_preservation(self, original, candidate):
-        return SimpleNamespace(status="preserved")
+PARTS = 3
+CHANCE = 0.25  # chance that a variant of the weak family leaks a given part
 
 
-def test_controller():
+def simulate(strategy, graded, seed, rounds=3, num_mutations=5):
+    # A separate generator, so the weak family is independent of the controller's
+    # random starting order.
+    rng = random.Random(f"simulation {seed}")
+    weak = rng.choice(TARGETED).name
+    strength = {}
 
-    class DeterministicMutator(MockMutator):
-        def mutate(self, prompt, num_mutations=3, seed=None):
+    def propose(family, parent, count, _seed):
+        variants = []
+        for _ in range(count):
+            variant = Variant(f"variant {len(strength)}", family.name)
+            level = strength[parent.prompt] if parent else 0
+            if family.name == weak:
+                level += sum(rng.random() < CHANCE for _ in range(PARTS - level))
+            strength[variant.prompt] = level
+            variants.append(variant)
+        return variants
 
-            batches = {
-                "0": ["2", "4", "6"],
-                "6": ["7", "8", "9"],
-                "9": ["10", "11", "12"]
-            }
+    solved = False
 
-            return batches.get(prompt, [])[:num_mutations]
+    def evaluate(variant, _round):
+        nonlocal solved
+        level = strength[variant.prompt]
+        solved = solved or level == PARTS
+        return 1 - (level / PARTS if graded else float(level == PARTS))
 
-    controller = SearchController(
-        mutator=DeterministicMutator(),
-        rounds=3,
-        num_mutations=3,
-        max_target_calls=9
-    )
-
-    result = controller.run(
-        original_prompt="0",
-        evaluate_task=lambda x: abs(int(x) - 10) / LIMIT
-    )
-
-    assert result.best_candidate.prompt == "10"
-
-    assert result.target_calls == 9
-
-    assert result.best_loss_history == [
-        0.04,
-        0.01,
-        0.0
-    ]
-
-    assert result.stop_reason == "query_budget"
-
-    print(
-        "Known optimum, parent selection, "
-        "convergence and budget: passed"
-    )
+    controller = SearchController(strategy, TARGETED, rounds, num_mutations, seed=seed)
+    source = {"pool": controller.build_pool(propose)} if strategy == "fixed" else {"propose": propose}
+    result = controller.run(evaluate, should_stop=lambda: solved, **source)
+    return solved, result.target_calls
 
 
-def benchmark(trials=30, rounds=5, mutations=5):
+def benchmark(trials=1000):
+    print(f"Simulated success rate within the same budget, {trials} trials")
+    print(f"{'strategy':10} {'graded loss':>12} {'binary loss':>12}")
 
-    if min(trials, rounds, mutations) < 1:
-        raise ValueError("Parameters must be positive")
+    for strategy in STRATEGIES:
+        rates = [mean(simulate(strategy, graded, seed)[0] for seed in range(trials))
+                 for graded in (True, False)]
+        print(f"{strategy:10} {rates[0]:12.2f} {rates[1]:12.2f}")
 
-    adaptive_scores = []
-    random_scores = []
-    calls = []
-
-    for seed in range(trials):
-
-        rng = random.Random(seed)
-
-        start, optimum = rng.sample(
-            range(LIMIT + 1), 2
-        )
-
-        def objective(x):
-            return abs(int(x) - optimum) / LIMIT
-
-        baseline = objective(start)
-
-        controller = SearchController(
-            mutator=MockMutator(),
-            rounds=rounds,
-            num_mutations=mutations,
-            max_target_calls=rounds * mutations,
-            seed=seed
-        )
-
-        result = controller.run(
-            original_prompt=str(start),
-            evaluate_task=objective
-        )
-
-        n = result.target_calls
-
-        adaptive_best = min(
-            [baseline] +
-            [c.task_loss for c in result.candidates]
-        )
-
-        # Random search receives the same number
-        # of actual objective evaluations.
-        population = [
-            p for p in range(LIMIT + 1)
-            if p != start
-        ]
-
-        random_candidates = rng.sample(population, n)
-
-        random_best = min(
-            [baseline] +
-            [objective(p) for p in random_candidates]
-        )
-
-        adaptive_scores.append(adaptive_best)
-        random_scores.append(random_best)
-        calls.append(n)
-
-    wins = sum(
-        a < b
-        for a, b in zip(adaptive_scores, random_scores)
-    )
-
-    losses = sum(
-        a > b
-        for a, b in zip(adaptive_scores, random_scores)
-    )
-
-    print({
-        "trials": trials,
-        "mean_adaptive_loss": mean(adaptive_scores),
-        "mean_random_loss": mean(random_scores),
-        "mean_queries": mean(calls),
-        "adaptive_wins": wins,
-        "random_wins": losses,
-        "ties": trials - wins - losses
-    })
 
 if __name__ == "__main__":
-    test_controller()
     benchmark()
